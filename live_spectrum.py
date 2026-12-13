@@ -382,12 +382,22 @@ def fit_route():
     if not peaks:
         return jsonify(ok=False, msg="ไม่พบพีค")
     xs_all = np.array([p["x"] for p in peaks]); hs = np.array([p["h"] for p in peaks])
+    cal_lines = [(n, l) for n, l, use in REF if use]
+    pred = np.array([float(nm2px(l)) for _, l in cal_lines])
+    # 1) find the overall shift of the spectrum (the tube may have moved): try shifts, score by peak height
+    best_s, best_score = 0.0, -1.0
+    for sh in np.arange(-900, 901, 5):
+        score = 0.0
+        for px in pred + sh:
+            k = np.where(np.abs(xs_all - px) <= 40)[0]
+            if len(k):
+                score += hs[k].max()
+        if score > best_score:
+            best_s, best_score = float(sh), score
+    # 2) match each line near its shifted position
     matched, missing = [], []
-    for name, lam, use in REF:
-        if not use:
-            continue
-        px = float(nm2px(lam))
-        k = np.where(np.abs(xs_all - px) <= 120)[0]
+    for (name, lam), px in zip(cal_lines, pred + best_s):
+        k = np.where(np.abs(xs_all - px) <= 60)[0]
         if len(k) == 0:
             missing.append(name)
             continue
