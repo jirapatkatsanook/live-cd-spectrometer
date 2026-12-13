@@ -131,15 +131,17 @@ def find_peaks(y, min_frac=0.08, min_dist=15, half=5):
             chosen.append(i)
     out = []
     for i in sorted(chosen):
-        # centroid over the part of the peak above half its height (works for flat/saturated tops too)
-        lvl = 0.5 * ys[i]
+        # half height measured from the local floor (peaks often sit on a broad phosphor band),
+        # then centroid of the part above that level
+        w0, w1 = max(0, i - 120), min(len(y), i + 121)
+        base = ys[w0:w1].min()
+        lvl = base + 0.5 * (ys[i] - base)
         a, b = i, i + 1
         while a > 0 and ys[a - 1] > lvl:
             a -= 1
         while b < len(y) and ys[b] > lvl:
             b += 1
-        a, b = max(0, a - half), min(len(y), b + half)
-        seg = y[a:b] - y[a:b].min()
+        seg = np.clip(y[a:b] - lvl, 0, None)
         if seg.sum() > 0:
             c = float((np.arange(a, b) * seg).sum() / seg.sum())
             out.append({"x": round(c, 2), "h": float(ys[i])})
