@@ -16,6 +16,7 @@ Then open on the laptop:  http://raspberrypi:8000
 """
 import argparse
 import json
+import os
 import threading
 import time
 from datetime import datetime
@@ -35,11 +36,50 @@ except ImportError:
 WIDTH, HEIGHT = 4056, 3040
 PREVIEW_STEP = 4               # preview image = every 4th pixel (1014 x 760)
 
-# Predicted pixel positions from the model (theta_c = 20.00 deg, F = 25 mm, p = 1.55 um, d = 1.600 um)
-PREDICTED = [
-    ("Hg 404.66", 517), ("Hg 435.83", 845), ("Tb 487.7", 1394),
-    ("532 laser", 1864), ("Hg 546.07", 2016), ("Eu 611.6", 2725),
-]
+# ---------------- wavelength calibration, equation (7) ----------------
+# lambda = (d/m) * sin(theta_c + atan((x - xc) * p / F))
+# Starting values: preliminary fit from the fluorescent lamp (2026-12-13).
+# "Save" on the web page writes calibration.json next to this script; it is loaded on start.
+CAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibration.json")
+CAL = {"theta_c": 19.92, "F": 29.47, "d_um": 1.6, "p_um": 1.55, "xc": 2028.0, "m": 1,
+       "source": "preliminary fit (live view) 2026-12-13"}
+if os.path.exists(CAL_FILE):
+    with open(CAL_FILE) as f:
+        CAL.update(json.load(f))
+
+# Reference lines: (name, wavelength nm, used for calibration?)
+REF = [("Hg 404.66", 404.66, True), ("Hg 435.83", 435.83, True), ("Tb 487.7", 487.7, True),
+       ("laser 532", 532.0, False), ("Hg 546.07", 546.07, True), ("Eu 611.6", 611.6, True),
+       ("laser 650", 650.0, False)]
+
+
+def px2nm(x, th=None, F=None):
+    th = CAL["theta_c"] if th is None else th
+    F = CAL["F"] if F is None else F
+    return CAL["d_um"] * 1000.0 / CAL["m"] * np.sin(np.radians(th) + np.arctan((np.asarray(x, float) - CAL["xc"]) * CAL["p_um"] / 1000.0 / F))
+
+
+def nm2px(lam, th=None, F=None):
+    th = CAL["theta_c"] if th is None else th
+    F = CAL["F"] if F is None else F
+    a = np.arcsin(CAL["m"] * np.asarray(lam, float) / (CAL["d_um"] * 1000.0)) - np.radians(th)
+    return CAL["xc"] + F * np.tan(a) / (CAL["p_um"] / 1000.0)
+
+
+def fit_cal(xs, lams, th0, F0):
+    """Gauss-Newton least squares for (theta_c, F) in equation (7)."""
+    q = np.array([th0, F0], float)
+    for _ in range(50):
+        r = px2nm(xs, *q) - lams
+        J = np.empty((len(xs), 2))
+        for j, h in enumerate((1e-4, 1e-3)):
+            dq = q.copy(); dq[j] += h
+            J[:, j] = (px2nm(xs, *dq) - px2nm(xs, *q)) / h
+        step, *_ = np.linalg.lstsq(J, -r, rcond=None)
+        q += step
+        if np.all(np.abs(step) < 1e-7):
+            break
+    return q, px2nm(xs, *q) - lams
 
 p = argparse.ArgumentParser()
 p.add_argument("--exp", type=int, default=100000, help="exposure time in microseconds")
@@ -152,7 +192,7 @@ canvas{display:block;width:100%;border:1px solid #ddd}
 .cap{color:#666;margin:4px 0 12px}
 #peakbox{max-height:240px;overflow-y:auto;display:inline-block;border:1px solid #eee}
 </style></head><body>
-<h3 style="margin:0 0 8px">สเปกตรัมสด (แกน x = พิกเซลเต็มเซนเซอร์ 0–4056)</h3>
+<h3 style="margin:0 0 8px">สเปกตรัมสด (แกนล่าง = พิกเซล 0–4056 · แกนบน = ความยาวคลื่นจากการสอบเทียบ)</h3>
 
 <div class="bar">
  <label>Exposure (µs) <input id="exp"></label>
@@ -168,26 +208,42 @@ canvas{display:block;width:100%;border:1px solid #ddd}
   <select id="bright"><option>1</option><option>2</option><option selected>4</option><option>8</option><option>16</option></select>×</label>
  <label><input type="checkbox" id="full" style="width:auto"> แสดงภาพเต็มเฟรม</label>
  <label><input type="checkbox" id="pause" style="width:auto"> หยุดภาพ</label>
- <span class="stat" id="cursor">ชี้เมาส์เพื่ออ่านตำแหน่งพิกเซล</span>
+ <span class="stat" id="cursor">ชี้เมาส์เพื่ออ่านตำแหน่ง</span>
 </div>
 
 <canvas id="cam" width="1600" height="300"></canvas>
 <div class="cap">ภาพจากกล้อง (ความสว่างภาพปรับเพื่อการดูเท่านั้น ไม่มีผลกับกราฟ) · เส้นส้ม = แถวที่นำมารวมเป็นกราฟ</div>
 
-<canvas id="c" width="1600" height="360"></canvas>
-<div class="cap">เส้นประสีเทา = ค่าทำนายจากแบบจำลอง (θc 20.00°) · ตัวเลขสีแดง = ตำแหน่งกึ่งกลางพีค (centroid)</div>
+<canvas id="c" width="1600" height="380"></canvas>
+<div class="cap">เส้นประสีเทา = ตำแหน่งของเส้นอ้างอิงตามการสอบเทียบปัจจุบัน · ตัวเลขสีแดง = ความยาวคลื่นของพีค (แสดง 8 พีคที่สูงที่สุด)</div>
 
-<div id="peakbox"><table id="peaks"></table></div>
+<div class="bar" style="align-items:flex-start">
+ <div id="peakbox"><table id="peaks"></table></div>
+ <div style="border:1px solid #eee;padding:8px 12px;min-width:420px">
+  <div><b>การสอบเทียบ</b> <span class="stat" id="calinfo"></span></div>
+  <div class="bar" style="margin:8px 0">
+   <button onclick="doFit()">สอบเทียบจากหลอดฟลูออเรสเซนต์ (ภาพปัจจุบัน)</button>
+   <button id="savebtn" onclick="saveCal()" disabled>ใช้ค่านี้และบันทึก</button>
+  </div>
+  <div id="fitres" class="stat">ส่องหลอดฟลูออเรสเซนต์ ให้พิกเซลอิ่มตัวเป็น 0 แล้วกดปุ่มสอบเทียบ</div>
+ </div>
+</div>
 
 <script>
-const PRED=%PRED%, SW=4056, SH=3040, STEP=%STEP%;
-let last=null, curX=null, frame=new Image(), busy=false;
+const SW=4056, SH=3040, STEP=%STEP%;
+let CAL=null, REFS=[], last=null, curX=null, frame=new Image(), busy=false, pending=null;
 const c=document.getElementById('c'), g=c.getContext('2d');
 const cc=document.getElementById('cam'), gc=cc.getContext('2d');
-const X=(px,W)=>px/SW*W;
+const X=(px,W)=>px/SW*W, RAD=Math.PI/180;
+function px2nm(x,th=CAL.theta_c,F=CAL.F){return CAL.d_um*1000/CAL.m*Math.sin(th*RAD+Math.atan((x-CAL.xc)*CAL.p_um/1000/F));}
+function nm2px(l){return CAL.xc+CAL.F*Math.tan(Math.asin(CAL.m*l/(CAL.d_um*1000))-CAL.theta_c*RAD)/(CAL.p_um/1000);}
 
+async function loadCal(){
+ const r=await fetch('/cal'); const d=await r.json(); CAL=d.cal; REFS=d.refs;
+ document.getElementById('calinfo').textContent=`θc = ${CAL.theta_c.toFixed(3)}°, F = ${CAL.F.toFixed(2)} mm (${CAL.source})`;
+}
 async function load(){
- if(busy||pause.checked)return; busy=true;
+ if(busy||pause.checked||!CAL)return; busy=true;
  try{
   const r=await fetch('/data'); last=await r.json();
   document.getElementById('info').innerHTML=
@@ -199,20 +255,22 @@ async function load(){
  }finally{busy=false;}
 }
 
-function nearest(x){
- let best=null; PRED.forEach(([n,px])=>{const d=x-px; if(Math.abs(d)<=80&&(!best||Math.abs(d)<Math.abs(best.d)))best={n,d};});
+function nearestRef(l){
+ let best=null; REFS.forEach(rf=>{const d=l-rf.nm; if(Math.abs(d)<=6&&(!best||Math.abs(d)<Math.abs(best.d)))best={n:rf.name,d};});
  return best;
 }
 function peakTable(){
+ const ps=[...last.peaks].sort((a,b)=>b.h-a.h).slice(0,12).sort((a,b)=>a.x-b.x);
  document.getElementById('peaks').innerHTML=
-  '<tr><th>#</th><th>พีค (px)</th><th>ความสูง</th><th>เส้นทำนายที่ใกล้สุด</th><th>ต่าง (px)</th></tr>'+
-  last.peaks.map((p,i)=>{const nb=nearest(p.x);
-   return `<tr><td>${i+1}</td><td>${p.x.toFixed(1)}</td><td>${p.h.toFixed(0)}</td><td>${nb?nb.n:'–'}</td><td>${nb?nb.d.toFixed(1):'–'}</td></tr>`;}).join('');
+  '<tr><th>พีค (px)</th><th>λ (nm)</th><th>ความสูง</th><th>เส้นอ้างอิงใกล้สุด</th><th>Δλ (nm)</th></tr>'+
+  ps.map(p=>{const l=px2nm(p.x), nb=nearestRef(l);
+   return `<tr><td>${p.x.toFixed(1)}</td><td>${l.toFixed(1)}</td><td>${p.h.toFixed(0)}</td><td>${nb?nb.n:'–'}</td><td>${nb?(nb.d>=0?'+':'')+nb.d.toFixed(2):'–'}</td></tr>`;}).join('');
 }
 
-function predLines(ctx,W,H,label){
+function refLines(ctx,W,H,label){
  ctx.save(); ctx.strokeStyle='#aaa'; ctx.setLineDash([4,4]); ctx.fillStyle='#888'; ctx.font='13px sans-serif';
- PRED.forEach(([n,px])=>{const x=X(px,W); ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke(); if(label)ctx.fillText(n,x+3,14);});
+ REFS.forEach(rf=>{const px=nm2px(rf.nm); if(!(px>=0&&px<SW))return; const x=X(px,W);
+  ctx.beginPath(); ctx.moveTo(x,label?22:0); ctx.lineTo(x,H); ctx.stroke(); if(label)ctx.fillText(rf.name,x+3,36);});
  ctx.restore();
 }
 function cross(ctx,W,H){
@@ -225,10 +283,9 @@ function drawCam(){
  const full=document.getElementById('full').checked;
  const W=cc.width, H=full?Math.round(SH/SW*W):300;
  if(cc.height!==H)cc.height=H;
- const sc=W/SW;                                   // canvas px per sensor px (same in x and y)
+ const sc=W/SW;
  let top=0, rowsShown=SH;
  if(!full){
-  // true aspect ratio if possible, but always show the whole summed band with some margin
   rowsShown=Math.min(SH,Math.max(Math.round(H/sc),Math.round((last.rows[1]-last.rows[0])*1.3)));
   const mid=(last.rows[0]+last.rows[1])/2;
   top=Math.max(0,Math.min(SH-rowsShown,Math.round(mid-rowsShown/2)));
@@ -242,43 +299,108 @@ function drawCam(){
  gc.save(); gc.strokeStyle='#f80'; gc.lineWidth=1.5;
  [last.rows[0],last.rows[1]].forEach(r=>{const y=(r-top)/rowsShown*H; gc.beginPath(); gc.moveTo(0,y); gc.lineTo(W,y); gc.stroke();});
  gc.restore();
- predLines(gc,W,H,false); cross(gc,W,H);
+ refLines(gc,W,H,false); cross(gc,W,H);
 }
 
 function draw(){
  if(!last)return;
  const W=c.width,H=c.height,y=last.profile,n=y.length; g.clearRect(0,0,W,H); if(!n)return;
- const m=Math.max(...y)||1;
- predLines(g,W,H,true);
+ const m=Math.max(...y)||1, top=44, bot=22, ph=H-top-bot;
+ g.fillStyle='#111'; g.font='13px sans-serif';
+ for(let l=400;l<=700;l+=25){const px=nm2px(l); if(!(px>=0&&px<SW))continue; const x=X(px,W);
+  g.fillRect(x,0,1,l%50===0?8:4); if(l%50===0)g.fillText(l+' nm',x+3,16);}
+ refLines(g,W,H,true);
  g.strokeStyle='#111'; g.beginPath();
- for(let i=0;i<n;i++){const x=i/(n-1)*W, v=H-20-(y[i]/m)*(H-40); i?g.lineTo(x,v):g.moveTo(x,v);} g.stroke();
- g.fillStyle='#b00'; g.font='13px sans-serif';
- last.peaks.forEach(p=>{const x=X(p.x,W), v=H-20-(p.h/m)*(H-40); g.fillText(p.x.toFixed(1),x+3,Math.max(28,v-4));});
+ for(let i=0;i<n;i++){const x=i/(n-1)*W, v=top+ph-(y[i]/m)*ph; i?g.lineTo(x,v):g.moveTo(x,v);} g.stroke();
+ g.fillStyle='#b00';
+ [...last.peaks].sort((a,b)=>b.h-a.h).slice(0,8).forEach(p=>{const x=X(p.x,W), v=top+ph-(p.h/m)*ph;
+  g.fillText(px2nm(p.x).toFixed(1),x+3,Math.max(top+12,v-4));});
  g.fillStyle='#111'; for(let t=0;t<=4000;t+=500){g.fillText(t,X(t,W)+2,H-4);}
  cross(g,W,H);
 }
 
 function track(e){
  const r=e.target.getBoundingClientRect(); curX=(e.clientX-r.left)/r.width*SW;
- document.getElementById('cursor').textContent='พิกเซล x = '+curX.toFixed(0);
+ document.getElementById('cursor').textContent=`พิกเซล x = ${curX.toFixed(0)} · λ ≈ ${px2nm(curX).toFixed(1)} nm`;
  draw(); drawCam();
 }
 [c,cc].forEach(el=>{el.addEventListener('mousemove',track);
  el.addEventListener('mouseleave',()=>{curX=null; draw(); drawCam();});});
 ['bright','full'].forEach(id=>document.getElementById(id).addEventListener('change',drawCam));
 
+async function doFit(){
+ const r=await fetch('/fit'); const d=await r.json(); const box=document.getElementById('fitres');
+ if(!d.ok){box.innerHTML=`<span style="color:#b00">${d.msg}</span>`; pending=null; savebtn.disabled=true; return;}
+ pending=d;
+ box.innerHTML=`<div>ได้ θc = <b>${d.theta_c.toFixed(3)}°</b>, F = <b>${d.F.toFixed(2)} mm</b> · RMSE = <b>${d.rmse.toFixed(2)} nm</b> (${d.matched.length} เส้น)</div>`+
+  '<table style="margin-top:6px"><tr><th>เส้น</th><th>λ อ้างอิง (nm)</th><th>พีค (px)</th><th>คลาดเคลื่อน (nm)</th></tr>'+
+  d.matched.map(mt=>`<tr><td>${mt.name}</td><td>${mt.nm.toFixed(2)}</td><td>${mt.x.toFixed(1)}</td><td>${(mt.res>=0?'+':'')+mt.res.toFixed(2)}</td></tr>`).join('')+'</table>'+
+  (d.missing.length?`<div>ไม่พบ: ${d.missing.join(', ')}</div>`:'')+
+  '<div>ยังไม่ได้บันทึก — ตรวจแล้วกด "ใช้ค่านี้และบันทึก"</div>';
+ savebtn.disabled=false;
+}
+async function saveCal(){
+ if(!pending)return;
+ await fetch('/savecal?'+new URLSearchParams({theta_c:pending.theta_c,F:pending.F,rmse:pending.rmse,n:pending.matched.length}));
+ await loadCal(); savebtn.disabled=true;
+ document.getElementById('fitres').innerHTML+='<div style="color:#060">บันทึกแล้ว (calibration.json)</div>';
+}
 async function apply(){
  const q=new URLSearchParams({exp:exp.value,gain:gain.value,y0:y0.value,y1:y1.value});
  await fetch('/set?'+q);}
 function save(){window.location='/csv';}
 fetch('/data').then(r=>r.json()).then(d=>{exp.value=d.exp;gain.value=d.gain;});
+loadCal();
 setInterval(load,700);
 </script></body></html>"""
 
 
 @app.route("/")
 def index():
-    return PAGE.replace("%PRED%", json.dumps(PREDICTED)).replace("%STEP%", str(PREVIEW_STEP))
+    return PAGE.replace("%STEP%", str(PREVIEW_STEP))
+
+
+@app.route("/cal")
+def get_cal():
+    return jsonify(cal=CAL, refs=[{"name": n, "nm": l, "cal": c} for n, l, c in REF])
+
+
+@app.route("/fit")
+def fit_route():
+    with lock:
+        peaks = list(state["peaks"])
+    if not peaks:
+        return jsonify(ok=False, msg="ไม่พบพีค")
+    xs_all = np.array([p["x"] for p in peaks]); hs = np.array([p["h"] for p in peaks])
+    matched, missing = [], []
+    for name, lam, use in REF:
+        if not use:
+            continue
+        px = float(nm2px(lam))
+        k = np.where(np.abs(xs_all - px) <= 60)[0]
+        if len(k) == 0:
+            missing.append(name)
+            continue
+        j = k[np.argmax(hs[k])]
+        matched.append({"name": name, "nm": lam, "x": float(xs_all[j])})
+    if len(matched) < 3:
+        return jsonify(ok=False, msg="พบเส้นอ้างอิงน้อยกว่า 3 เส้น (ไม่พบ: %s) ตรวจว่าส่องหลอดฟลูออเรสเซนต์อยู่และพิกเซลไม่อิ่มตัว" % ", ".join(missing))
+    xs = np.array([m["x"] for m in matched]); ls = np.array([m["nm"] for m in matched])
+    q, res = fit_cal(xs, ls, CAL["theta_c"], CAL["F"])
+    for m, r in zip(matched, res):
+        m["res"] = float(r)
+    return jsonify(ok=True, theta_c=float(q[0]), F=float(q[1]), rmse=float(np.sqrt(np.mean(res ** 2))),
+                   matched=matched, missing=missing)
+
+
+@app.route("/savecal")
+def save_cal():
+    CAL["theta_c"] = float(request.args["theta_c"]); CAL["F"] = float(request.args["F"])
+    CAL["source"] = "fluorescent fit %s, %s lines, RMSE %.2f nm" % (
+        datetime.now().strftime("%Y-%m-%d %H:%M"), request.args.get("n", "?"), float(request.args.get("rmse", "nan")))
+    with open(CAL_FILE, "w") as f:
+        json.dump(CAL, f, indent=1)
+    return "ok"
 
 
 @app.route("/data")
@@ -322,9 +444,10 @@ def save_csv():
         prof, peaks = list(state["profile"]), list(state["peaks"])
         meta = dict(exp=state["exp"], gain=state["gain"], rows=state["rows"])
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    lines = [f"# exposure_us={meta['exp']}, gain={meta['gain']}, rows={meta['rows']}", "pixel,intensity"]
-    lines += [f"{i},{v}" for i, v in enumerate(prof)]
-    lines += ["", "peak_pixel,height"] + [f"{p['x']},{p['h']}" for p in peaks]
+    lines = [f"# exposure_us={meta['exp']}, gain={meta['gain']}, rows={meta['rows']}, theta_c={CAL['theta_c']:.4f}, F={CAL['F']:.3f}", "pixel,wavelength_nm,intensity"]
+    lam = px2nm(np.arange(len(prof)))
+    lines += [f"{i},{lam[i]:.3f},{v}" for i, v in enumerate(prof)]
+    lines += ["", "peak_pixel,peak_wavelength_nm,height"] + [f"{p['x']},{float(px2nm(p['x'])):.3f},{p['h']}" for p in peaks]
     return Response("\n".join(lines), mimetype="text/csv",
                     headers={"Content-Disposition": f"attachment; filename=spectrum_{stamp}.csv"})
 
