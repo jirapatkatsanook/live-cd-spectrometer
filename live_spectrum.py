@@ -151,18 +151,18 @@ def loop():
     while True:
         img = cam.capture_array("main")                      # H x W x 3, uint8 (BGR order)
         small = np.ascontiguousarray(img[::PREVIEW_STEP, ::PREVIEW_STEP])
-        mono = img.sum(axis=2, dtype=np.uint16)
-        rows = mono.sum(axis=1, dtype=np.float64)
         with lock:
             y0, y1 = state["y0"], state["y1"]
         if y0 is None or y1 is None:
-            # automatic: rows brighter than half of the brightest row band
+            # automatic: rows brighter than half of the brightest row band (found on the small image)
+            rows = small.sum(axis=(1, 2), dtype=np.float64)
             r = rows - np.median(rows)
-            idx = np.where(r > 0.5 * r.max())[0] if r.max() > 0 else np.array([HEIGHT // 2])
-            y0, y1 = int(idx.min()), int(idx.max()) + 1
-        prof = mono[y0:y1, :].sum(axis=0, dtype=np.float64)
+            idx = np.where(r > 0.5 * r.max())[0] if r.max() > 0 else np.array([HEIGHT // (2 * PREVIEW_STEP)])
+            y0, y1 = int(idx.min()) * PREVIEW_STEP, min(HEIGHT, (int(idx.max()) + 1) * PREVIEW_STEP)
+        band = img[y0:y1]                                     # only the summed rows are processed at full size
+        prof = band.sum(axis=(0, 2), dtype=np.uint32).astype(np.float64)
         prof = prof - np.percentile(prof, 5)
-        sat = int((img[y0:y1, :, :] >= 255).sum())
+        sat = int(np.count_nonzero(band == 255))
         peaks = find_peaks(prof)
         now = time.time()
         with lock:
@@ -231,7 +231,8 @@ canvas{display:block;width:100%;border:1px solid #ddd}
 
 <script>
 const SW=4056, SH=3040, STEP=%STEP%;
-let CAL=null, REFS=[], last=null, curX=null, frame=new Image(), busy=false, pending=null;
+let CAL=null, REFS=[], last=null, curX=null, frame=new Image(), busy=false, pending=null, ymax=1, raf=0;
+const camBase=document.createElement('canvas'), cb=camBase.getContext('2d'); let camTop=0, camRows=1;
 const c=document.getElementById('c'), g=c.getContext('2d');
 const cc=document.getElementById('cam'), gc=cc.getContext('2d');
 const X=(px,W)=>px/SW*W, RAD=Math.PI/180;
@@ -248,9 +249,10 @@ async function load(){
   const r=await fetch('/data'); last=await r.json();
   document.getElementById('info').innerHTML=
    `แถวที่รวม ${last.rows[0]}–${last.rows[1]} · พิกเซลอิ่มตัว <b style="color:${last.sat>0?'#b00':'#111'}">${last.sat}</b> · ${last.fps} เฟรม/วินาที`;
+  ymax=Math.max(...last.profile)||1;
   peakTable(); draw();
   const im=new Image();
-  im.onload=()=>{frame=im; drawCam();};
+  im.onload=()=>{frame=im; renderCamBase(); drawCam();};
   im.src='/frame.jpg?id='+last.frame_id;
  }finally{busy=false;}
 }
@@ -278,11 +280,12 @@ function cross(ctx,W,H){
  ctx.save(); ctx.strokeStyle='#06c'; ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke(); ctx.restore();
 }
 
-function drawCam(){
+function renderCamBase(){
  if(!last)return;
  const full=document.getElementById('full').checked;
  const W=cc.width, H=full?Math.round(SH/SW*W):300;
  if(cc.height!==H)cc.height=H;
+ camBase.width=W; camBase.height=H;
  const sc=W/SW;
  let top=0, rowsShown=SH;
  if(!full){
@@ -290,14 +293,20 @@ function drawCam(){
   const mid=(last.rows[0]+last.rows[1])/2;
   top=Math.max(0,Math.min(SH-rowsShown,Math.round(mid-rowsShown/2)));
  }
- gc.fillStyle='#000'; gc.fillRect(0,0,W,H);
+ camTop=top; camRows=rowsShown;
+ cb.fillStyle='#000'; cb.fillRect(0,0,W,H);
  if(frame.complete&&frame.naturalWidth){
-  gc.save(); gc.filter=`brightness(${bright.value})`;
-  gc.drawImage(frame,0,top/STEP,frame.naturalWidth,rowsShown/STEP,0,0,W,H);
-  gc.restore();
+  cb.save(); cb.filter=`brightness(${bright.value})`;
+  cb.drawImage(frame,0,top/STEP,frame.naturalWidth,rowsShown/STEP,0,0,W,H);
+  cb.restore();
  }
+}
+function drawCam(){
+ if(!last)return;
+ const W=cc.width, H=cc.height;
+ gc.drawImage(camBase,0,0);
  gc.save(); gc.strokeStyle='#f80'; gc.lineWidth=1.5;
- [last.rows[0],last.rows[1]].forEach(r=>{const y=(r-top)/rowsShown*H; gc.beginPath(); gc.moveTo(0,y); gc.lineTo(W,y); gc.stroke();});
+ [last.rows[0],last.rows[1]].forEach(r=>{const y=(r-camTop)/camRows*H; gc.beginPath(); gc.moveTo(0,y); gc.lineTo(W,y); gc.stroke();});
  gc.restore();
  refLines(gc,W,H,false); cross(gc,W,H);
 }
@@ -305,7 +314,7 @@ function drawCam(){
 function draw(){
  if(!last)return;
  const W=c.width,H=c.height,y=last.profile,n=y.length; g.clearRect(0,0,W,H); if(!n)return;
- const m=Math.max(...y)||1, top=44, bot=22, ph=H-top-bot;
+ const m=ymax, top=44, bot=22, ph=H-top-bot;
  g.fillStyle='#111'; g.font='13px sans-serif';
  for(let l=400;l<=700;l+=25){const px=nm2px(l); if(!(px>=0&&px<SW))continue; const x=X(px,W);
   g.fillRect(x,0,1,l%50===0?8:4); if(l%50===0)g.fillText(l+' nm',x+3,16);}
@@ -323,11 +332,11 @@ function draw(){
 function track(e){
  const r=e.target.getBoundingClientRect(); curX=(e.clientX-r.left)/r.width*SW;
  document.getElementById('cursor').textContent=`พิกเซล x = ${curX.toFixed(0)} · λ ≈ ${px2nm(curX).toFixed(1)} nm`;
- draw(); drawCam();
+ if(!raf)raf=requestAnimationFrame(()=>{raf=0; draw(); drawCam();});
 }
 [c,cc].forEach(el=>{el.addEventListener('mousemove',track);
  el.addEventListener('mouseleave',()=>{curX=null; draw(); drawCam();});});
-['bright','full'].forEach(id=>document.getElementById(id).addEventListener('change',drawCam));
+['bright','full'].forEach(id=>document.getElementById(id).addEventListener('change',()=>{renderCamBase(); drawCam();}));
 
 async function doFit(){
  const r=await fetch('/fit'); const d=await r.json(); const box=document.getElementById('fitres');
