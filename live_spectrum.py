@@ -137,6 +137,8 @@ def find_peaks(y, min_frac=0.08, min_dist=15, half=5):
         # then centroid of the part above that level
         w0, w1 = max(0, i - 120), min(len(y), i + 121)
         base = ys[w0:w1].min()
+        if ys[i] - base < 0.03 * ys.max():      # skip tiny bumps on a flat band (noise)
+            continue
         lvl = base + 0.5 * (ys[i] - base)
         a, b = i, i + 1
         while a > 0 and ys[a - 1] > lvl:
