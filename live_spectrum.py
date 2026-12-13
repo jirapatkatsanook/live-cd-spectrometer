@@ -260,7 +260,7 @@ function nearestRef(l){
  return best;
 }
 function peakTable(){
- const ps=[...last.peaks].sort((a,b)=>b.h-a.h).slice(0,12).sort((a,b)=>a.x-b.x);
+ const ps=[]; [...last.peaks].sort((a,b)=>b.h-a.h).forEach(p=>{if(ps.length<12&&ps.every(q=>Math.abs(q.x-p.x)>80))ps.push(p);}); ps.sort((a,b)=>a.x-b.x);
  document.getElementById('peaks').innerHTML=
   '<tr><th>พีค (px)</th><th>λ (nm)</th><th>ความสูง</th><th>เส้นอ้างอิงใกล้สุด</th><th>Δλ (nm)</th></tr>'+
   ps.map(p=>{const l=px2nm(p.x), nb=nearestRef(l);
@@ -313,7 +313,8 @@ function draw(){
  g.strokeStyle='#111'; g.beginPath();
  for(let i=0;i<n;i++){const x=i/(n-1)*W, v=top+ph-(y[i]/m)*ph; i?g.lineTo(x,v):g.moveTo(x,v);} g.stroke();
  g.fillStyle='#b00';
- [...last.peaks].sort((a,b)=>b.h-a.h).slice(0,8).forEach(p=>{const x=X(p.x,W), v=top+ph-(p.h/m)*ph;
+ const lab=[]; [...last.peaks].sort((a,b)=>b.h-a.h).forEach(p=>{if(lab.length<8&&lab.every(q=>Math.abs(q.x-p.x)>80))lab.push(p);});
+ lab.forEach(p=>{const x=X(p.x,W), v=top+ph-(p.h/m)*ph;
   g.fillText(px2nm(p.x).toFixed(1),x+3,Math.max(top+12,v-4));});
  g.fillStyle='#111'; for(let t=0;t<=4000;t+=500){g.fillText(t,X(t,W)+2,H-4);}
  cross(g,W,H);
@@ -377,7 +378,7 @@ def fit_route():
         if not use:
             continue
         px = float(nm2px(lam))
-        k = np.where(np.abs(xs_all - px) <= 60)[0]
+        k = np.where(np.abs(xs_all - px) <= 120)[0]
         if len(k) == 0:
             missing.append(name)
             continue
