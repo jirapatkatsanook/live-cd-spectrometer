@@ -85,13 +85,15 @@ p = argparse.ArgumentParser()
 p.add_argument("--exp", type=int, default=100000, help="exposure time in microseconds")
 p.add_argument("--gain", type=float, default=1.0, help="analogue gain")
 p.add_argument("--port", type=int, default=8000)
+p.add_argument("--y0", type=int, default=2450, help="first summed row (use 0 with --y1 0 for automatic)")
+p.add_argument("--y1", type=int, default=2750, help="last summed row")
 p.add_argument("--rotate180", action="store_true", help="rotate the image 180 deg")
 p.add_argument("--no-rotate", action="store_true", help="(default, kept so old commands still work)")
 args = p.parse_args()
 
 state = {
     "exp": args.exp, "gain": args.gain,
-    "y0": None, "y1": None,          # rows summed; None = automatic
+    "y0": (args.y0 if args.y1 > args.y0 else None), "y1": (args.y1 if args.y1 > args.y0 else None),  # rows summed; None = automatic
     "profile": [], "peaks": [], "sat": 0, "rows": [0, 0], "fps": 0.0,
     "frame_id": 0,
 }
@@ -361,7 +363,7 @@ async function apply(){
  const q=new URLSearchParams({exp:exp.value,gain:gain.value,y0:y0.value,y1:y1.value});
  await fetch('/set?'+q);}
 function save(){window.location='/csv';}
-fetch('/data').then(r=>r.json()).then(d=>{exp.value=d.exp;gain.value=d.gain;});
+fetch('/data').then(r=>r.json()).then(d=>{exp.value=d.exp;gain.value=d.gain;if(d.y0!==null){y0.value=d.y0;y1.value=d.y1;}});
 loadCal();
 setInterval(load,700);
 </script></body></html>"""
