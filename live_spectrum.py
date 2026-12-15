@@ -213,7 +213,9 @@ canvas{display:block;width:100%;border:1px solid #ddd}
  <label>ความสว่างภาพ
   <select id="bright"><option>1</option><option>2</option><option selected>4</option><option>8</option><option>16</option></select>×</label>
  <label><input type="checkbox" id="full" style="width:auto"> แสดงภาพเต็มเฟรม</label>
- <label><input type="checkbox" id="pause" style="width:auto"> หยุดภาพ</label>
+ <button id="pausebtn" onclick="togglePause()" style="min-width:110px">⏸ หยุดภาพ</button>
+ <button onclick="copyData()">คัดลอกข้อมูล</button>
+ <span class="stat" id="copymsg" style="color:#060"></span>
  <span class="stat" id="cursor">ชี้เมาส์เพื่ออ่านตำแหน่ง</span>
 </div>
 
@@ -237,7 +239,7 @@ canvas{display:block;width:100%;border:1px solid #ddd}
 
 <script>
 const SW=4056, SH=3040, STEP=%STEP%;
-let CAL=null, REFS=[], last=null, curX=null, frame=new Image(), busy=false, pending=null, ymax=1, raf=0;
+let paused=false, lastFit=null, CAL=null, REFS=[], last=null, curX=null, frame=new Image(), busy=false, pending=null, ymax=1, raf=0;
 const camBase=document.createElement('canvas'), cb=camBase.getContext('2d'); let camTop=0, camRows=1;
 const c=document.getElementById('c'), g=c.getContext('2d');
 const cc=document.getElementById('cam'), gc=cc.getContext('2d');
@@ -250,7 +252,7 @@ async function loadCal(){
  document.getElementById('calinfo').textContent=`θc = ${CAL.theta_c.toFixed(3)}°, F = ${CAL.F.toFixed(2)} mm (${CAL.source})`;
 }
 async function load(){
- if(busy||pause.checked||!CAL)return; busy=true;
+ if(busy||paused||!CAL)return; busy=true;
  try{
   const r=await fetch('/data'); last=await r.json();
   document.getElementById('info').innerHTML=
@@ -344,10 +346,47 @@ function track(e){
  el.addEventListener('mouseleave',()=>{curX=null; draw(); drawCam();});});
 ['bright','full'].forEach(id=>document.getElementById(id).addEventListener('change',()=>{renderCamBase(); drawCam();}));
 
+
+function togglePause(){
+ paused=!paused;
+ const b=document.getElementById('pausebtn');
+ b.textContent=paused?'▶ เล่นต่อ':'⏸ หยุดภาพ';
+ b.style.background=paused?'#fde7e7':'';
+}
+function copyText(t){
+ const ta=document.createElement('textarea'); ta.value=t; ta.style.position='fixed'; ta.style.opacity='0';
+ document.body.appendChild(ta); ta.select(); let ok=false;
+ try{ok=document.execCommand('copy');}catch(e){}
+ document.body.removeChild(ta);
+ if(!ok&&navigator.clipboard){navigator.clipboard.writeText(t); ok=true;}
+ return ok;
+}
+function copyData(){
+ if(!last||!CAL)return;
+ const now=new Date().toLocaleString('th-TH');
+ const L=[];
+ L.push('วันเวลา\\t'+now);
+ L.push('Exposure (µs)\\t'+last.exp+'\\tGain\\t'+last.gain+'\\tแถว\\t'+last.rows[0]+'–'+last.rows[1]+'\\tพิกเซลอิ่มตัว\\t'+last.sat);
+ L.push('ค่าสอบเทียบที่ใช้\\tθc (°)\\t'+CAL.theta_c.toFixed(4)+'\\tF (mm)\\t'+CAL.F.toFixed(3)+'\\t'+CAL.source);
+ L.push('');
+ L.push('พีค (px)\\tλ (nm)\\tความสูง\\tเส้นอ้างอิงใกล้สุด\\tΔλ (nm)');
+ const ps=[]; [...last.peaks].sort((a,b)=>b.h-a.h).forEach(p=>{if(ps.length<12&&ps.every(q=>Math.abs(q.x-p.x)>80))ps.push(p);}); ps.sort((a,b)=>a.x-b.x);
+ ps.forEach(p=>{const l=px2nm(p.x), nb=nearestRef(l); L.push([p.x.toFixed(1),l.toFixed(2),p.h.toFixed(0),nb?nb.n:'',nb?nb.d.toFixed(2):''].join('\\t'));});
+ if(lastFit&&lastFit.ok){
+  L.push('');
+  L.push('ผลสอบเทียบล่าสุด\\tθc (°)\\t'+lastFit.theta_c.toFixed(4)+'\\tF (mm)\\t'+lastFit.F.toFixed(3)+'\\tRMSE (nm)\\t'+lastFit.rmse.toFixed(3));
+  L.push('เส้น\\tλ อ้างอิง (nm)\\tพีค (px)\\tคลาดเคลื่อน (nm)');
+  lastFit.matched.forEach(mt=>L.push([mt.name,mt.nm.toFixed(2),mt.x.toFixed(1),mt.res.toFixed(3)].join('\\t')));
+ }
+ const ok=copyText(L.join('\\n'));
+ const m=document.getElementById('copymsg'); m.textContent=ok?'คัดลอกแล้ว — วางใน Excel/Google Sheets/Word ได้เลย':'คัดลอกไม่ได้';
+ setTimeout(()=>m.textContent='',4000);
+}
+
 async function doFit(){
  const r=await fetch('/fit'); const d=await r.json(); const box=document.getElementById('fitres');
  if(!d.ok){box.innerHTML=`<span style="color:#b00">${d.msg}</span>`; pending=null; savebtn.disabled=true; return;}
- pending=d;
+ pending=d; lastFit=d;
  box.innerHTML=`<div>ได้ θc = <b>${d.theta_c.toFixed(3)}°</b>, F = <b>${d.F.toFixed(2)} mm</b> · RMSE = <b>${d.rmse.toFixed(2)} nm</b> (${d.matched.length} เส้น)</div>`+
   '<table style="margin-top:6px"><tr><th>เส้น</th><th>λ อ้างอิง (nm)</th><th>พีค (px)</th><th>คลาดเคลื่อน (nm)</th></tr>'+
   d.matched.map(mt=>`<tr><td>${mt.name}</td><td>${mt.nm.toFixed(2)}</td><td>${mt.x.toFixed(1)}</td><td>${(mt.res>=0?'+':'')+mt.res.toFixed(2)}</td></tr>`).join('')+'</table>'+
