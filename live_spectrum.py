@@ -15,6 +15,7 @@ Then open on the laptop:  http://raspberrypi:8000
   For the report, analyse the RAW (.dng) files from rpicam-still.
 """
 import argparse
+import csv, io, shutil, statistics, tempfile, uuid
 import json
 import os
 import threading
@@ -48,8 +49,8 @@ if os.path.exists(CAL_FILE):
         CAL.update(json.load(f))
 
 # Reference lines: (name, wavelength nm, used for calibration?)
-REF = [("Hg 404.66", 404.66, True), ("Hg 435.83", 435.83, True), ("Tb 487.7", 487.7, True),
-       ("laser 532", 532.0, False), ("Hg 546.07", 546.07, True), ("Eu 611.6", 611.6, True),
+REF = [("Hg 404.66", 404.66, True), ("Hg 435.83", 435.83, True), ("Tb 487.7", 487.7, False),
+       ("laser 532", 532.0, False), ("Hg 546.07", 546.07, True), ("Eu 611.6", 611.6, False),
        ("laser 650", 650.0, False)]
 
 
@@ -173,7 +174,7 @@ def loop():
         now = time.time()
         with lock:
             preview["img"] = small
-            state.update(profile=prof.round(1).tolist(), peaks=peaks, sat=sat,
+            state.update(captured=time.monotonic(), profile=prof.round(1).tolist(), peaks=peaks, sat=sat,
                          rows=[y0, y1], fps=round(1.0 / max(now - t_last, 1e-3), 2),
                          frame_id=state["frame_id"] + 1)
         t_last = now
@@ -182,7 +183,7 @@ def loop():
 threading.Thread(target=loop, daemon=True).start()
 app = Flask(__name__)
 
-PAGE = """<!doctype html><html lang="th"><head><meta charset="utf-8">
+PAGE = r"""<!doctype html><html lang="th"><head><meta charset="utf-8">
 <title>Live spectrum</title>
 <style>
 body{font-family:Inter,"Noto Sans Thai",system-ui,sans-serif;margin:16px;color:#111;background:#fff;font-size:14px}
@@ -230,8 +231,15 @@ canvas{display:block;width:100%;border:1px solid #ddd}
  <div style="border:1px solid #eee;padding:8px 12px;min-width:420px">
   <div><b>การสอบเทียบ</b> <span class="stat" id="calinfo"></span></div>
   <div class="bar" style="margin:8px 0">
-   <button onclick="doFit()">สอบเทียบจากหลอดฟลูออเรสเซนต์ (ภาพปัจจุบัน)</button>
-   <button id="savebtn" onclick="saveCal()" disabled>ใช้ค่านี้และบันทึก</button>
+   <button onclick="operate('fit')">สอบเทียบจากหลอดฟลูออเรสเซนต์ (เฟรมล่าสุด)</button>
+   <button id="savebtn" onclick="operate('save')" disabled>ใช้ค่านี้และบันทึก</button>
+  </div>
+  <div id="measure" hidden>
+   <p>วัดทีละแหล่ง รอภาพใหม่ให้นิ่งก่อนกดแต่ละครั้ง</p>
+   <button id="lamp" onclick="operate('lamp')">บันทึกหลอด Tb + Eu</button>
+   <button id="laser" onclick="operate('laser')">บันทึกเลเซอร์ 532 nm เท่านั้น</button>
+   <p id="counts"></p>
+   <a id="t2">CSV ตาราง 2</a>　<a id="t3" hidden>CSV ตาราง 3</a>
   </div>
   <div id="fitres" class="stat">ส่องหลอดฟลูออเรสเซนต์ ให้พิกเซลอิ่มตัวเป็น 0 แล้วกดปุ่มสอบเทียบ</div>
  </div>
@@ -365,41 +373,69 @@ function copyData(){
  if(!last||!CAL)return;
  const now=new Date().toLocaleString('th-TH');
  const L=[];
- L.push('วันเวลา\\t'+now);
- L.push('Exposure (µs)\\t'+last.exp+'\\tGain\\t'+last.gain+'\\tแถว\\t'+last.rows[0]+'–'+last.rows[1]+'\\tพิกเซลอิ่มตัว\\t'+last.sat);
- L.push('ค่าสอบเทียบที่ใช้\\tθc (°)\\t'+CAL.theta_c.toFixed(4)+'\\tF (mm)\\t'+CAL.F.toFixed(3)+'\\t'+CAL.source);
+ L.push('วันเวลา\t'+now);
+ L.push('Exposure (µs)\t'+last.exp+'\tGain\t'+last.gain+'\tแถว\t'+last.rows[0]+'–'+last.rows[1]+'\tพิกเซลอิ่มตัว\t'+last.sat);
+ L.push('ค่าสอบเทียบที่ใช้\tθc (°)\t'+CAL.theta_c.toFixed(4)+'\tF (mm)\t'+CAL.F.toFixed(3)+'\t'+CAL.source);
  L.push('');
- L.push('พีค (px)\\tλ (nm)\\tความสูง\\tเส้นอ้างอิงใกล้สุด\\tΔλ (nm)');
+ L.push('พีค (px)\tλ (nm)\tความสูง\tเส้นอ้างอิงใกล้สุด\tΔλ (nm)');
  const ps=[]; [...last.peaks].sort((a,b)=>b.h-a.h).forEach(p=>{if(ps.length<12&&ps.every(q=>Math.abs(q.x-p.x)>80))ps.push(p);}); ps.sort((a,b)=>a.x-b.x);
- ps.forEach(p=>{const l=px2nm(p.x), nb=nearestRef(l); L.push([p.x.toFixed(1),l.toFixed(2),p.h.toFixed(0),nb?nb.n:'',nb?nb.d.toFixed(2):''].join('\\t'));});
- if(lastFit&&lastFit.ok){
+ ps.forEach(p=>{const l=px2nm(p.x), nb=nearestRef(l); L.push([p.x.toFixed(1),l.toFixed(2),p.h.toFixed(0),nb?nb.n:'',nb?nb.d.toFixed(2):''].join('\t'));});
+ if(lastFit){
   L.push('');
-  L.push('ผลสอบเทียบล่าสุด\\tθc (°)\\t'+lastFit.theta_c.toFixed(4)+'\\tF (mm)\\t'+lastFit.F.toFixed(3)+'\\tRMSE (nm)\\t'+lastFit.rmse.toFixed(3));
-  L.push('เส้น\\tλ อ้างอิง (nm)\\tพีค (px)\\tคลาดเคลื่อน (nm)');
-  lastFit.matched.forEach(mt=>L.push([mt.name,mt.nm.toFixed(2),mt.x.toFixed(1),mt.res.toFixed(3)].join('\\t')));
+  L.push('ผลสอบเทียบล่าสุด\tθc (°)\t'+lastFit.theta_c.toFixed(4)+'\tF (mm)\t'+lastFit.F.toFixed(3)+'\tRMSE (nm)\t'+lastFit.rmse.toFixed(3));
+  L.push('เส้น\tλ อ้างอิง (nm)\tพีค (px)\tคลาดเคลื่อน (nm)');
+  lastFit.matched.forEach(mt=>L.push([mt.name,mt.nm.toFixed(2),mt.x.toFixed(1),mt.res.toFixed(3)].join('\t')));
  }
- const ok=copyText(L.join('\\n'));
+ const ok=copyText(L.join('\n'));
  const m=document.getElementById('copymsg'); m.textContent=ok?'คัดลอกแล้ว — วางใน Excel/Google Sheets/Word ได้เลย':'คัดลอกไม่ได้';
  setTimeout(()=>m.textContent='',4000);
 }
 
-async function doFit(){
- const r=await fetch('/fit'); const d=await r.json(); const box=document.getElementById('fitres');
- if(!d.ok){box.innerHTML=`<span style="color:#b00">${d.msg}</span>`; pending=null; savebtn.disabled=true; return;}
- pending=d; lastFit=d;
- box.innerHTML=`<div>ได้ θc = <b>${d.theta_c.toFixed(3)}°</b>, F = <b>${d.F.toFixed(2)} mm</b> · RMSE = <b>${d.rmse.toFixed(2)} nm</b> (${d.matched.length} เส้น)</div>`+
-  '<table style="margin-top:6px"><tr><th>เส้น</th><th>λ อ้างอิง (nm)</th><th>พีค (px)</th><th>คลาดเคลื่อน (nm)</th></tr>'+
-  d.matched.map(mt=>`<tr><td>${mt.name}</td><td>${mt.nm.toFixed(2)}</td><td>${mt.x.toFixed(1)}</td><td>${(mt.res>=0?'+':'')+mt.res.toFixed(2)}</td></tr>`).join('')+'</table>'+
-  (d.missing.length?`<div>ไม่พบ: ${d.missing.join(', ')}</div>`:'')+
-  '<div>ยังไม่ได้บันทึก — ตรวจแล้วกด "ใช้ค่านี้และบันทึก"</div>';
- savebtn.disabled=false;
+let run=null, working=false;
+const el=id=>document.getElementById(id);
+function showRun(r){
+ run=r;
+ el('measure').hidden=!r;
+ if(!r)return;
+ lastFit=r;
+ const laser=r.laser.at(-1)?.[0];
+ el('counts').textContent='หลอด '+r.lamp.length+'/5 · เลเซอร์ '+r.laser.length+'/5'+
+ (laser?' · ล่าสุด FWHM '+laser.fwhm.toFixed(3)+' nm · R '+laser.R.toFixed(1):'');
+ for(const k of ['lamp','laser'])el(k).disabled=r[k].length===5;
+ el('t2').href='/table/2?id='+r.id;
+ el('t3').hidden=r.lamp.length!==5||r.laser.length!==5;
+ el('t3').href='/table/3?id='+r.id;
 }
-async function saveCal(){
- if(!pending)return;
- await fetch('/savecal?'+new URLSearchParams({theta_c:pending.theta_c,F:pending.F,rmse:pending.rmse,n:pending.matched.length}));
- await loadCal(); savebtn.disabled=true;
- document.getElementById('fitres').innerHTML+='<div style="color:#060">บันทึกแล้ว (calibration.json)</div>';
+async function operate(action){
+ if(working)return;
+ const box=el('fitres');
+ if(paused && action!=='save'){box.textContent='กดเล่นต่อก่อนวัด';return;}
+ if(action==='fit'){
+  pending=null; el('savebtn').disabled=true;
+  el('measure').hidden=true;
+ }
+ working=true;
+ try{
+  const id=action==='save'?pending.id:run?.id;
+  const response=await fetch('/experiment/'+action+'?id='+(id||''),{method:'POST'});
+  const d=await response.json();
+  if(!d.ok){box.textContent=d.msg; if(action==='fit')showRun(run); return;}
+  if(action==='fit'){
+   pending=d;
+   box.textContent='θc '+d.theta_c.toFixed(4)+'° · F '+d.F.toFixed(4)+' mm · RMSE ก่อน → หลัง '+
+    d.rmse_before.toFixed(3)+' → '+d.rmse.toFixed(3)+' nm'+
+    d.matched.map(m=>' | '+m.name+' ('+m.x+' px) '+m.before.toFixed(3)+' → '+m.after.toFixed(3)).join('')+
+    ' · ตรวจพีคก่อนบันทึก การบันทึกจะเริ่มชุดใหม่';
+   el('savebtn').disabled=false;
+  }else{
+   showRun(d.run);
+   box.textContent='บันทึกแล้ว';
+   if(action==='save'){pending=null;el('savebtn').disabled=true;await loadCal();}
+  }
+ }catch(e){box.textContent='ตรวจผลโดยโหลดหน้าใหม่ก่อนลองอีกครั้ง';}
+ finally{working=false;}
 }
+fetch('/experiment',{cache:'no-store'}).then(r=>r.json()).then(d=>{if(!working&&!pending&&!run)showRun(d.run)});
 async function apply(){
  const q=new URLSearchParams({exp:exp.value,gain:gain.value,y0:y0.value,y1:y1.value});
  await fetch('/set?'+q);}
@@ -420,52 +456,181 @@ def get_cal():
     return jsonify(cal=CAL, refs=[{"name": n, "nm": l, "cal": c} for n, l, c in REF])
 
 
-@app.route("/fit")
-def fit_route():
-    with lock:
-        peaks = list(state["peaks"])
-    if not peaks:
-        return jsonify(ok=False, msg="ไม่พบพีค")
-    xs_all = np.array([p["x"] for p in peaks]); hs = np.array([p["h"] for p in peaks])
-    cal_lines = [(n, l) for n, l, use in REF if use]
-    pred = np.array([float(nm2px(l)) for _, l in cal_lines])
-    # 1) find the overall shift of the spectrum (the tube may have moved): try shifts, score by peak height
-    best_s, best_score = 0.0, -1.0
-    for sh in np.arange(-900, 901, 5):
-        score = 0.0
-        for px in pred + sh:
-            k = np.where(np.abs(xs_all - px) <= 40)[0]
-            if len(k):
-                score += hs[k].max()
-        if score > best_score:
-            best_s, best_score = float(sh), score
-    # 2) match each line near its shifted position
-    matched, missing = [], []
-    for (name, lam), px in zip(cal_lines, pred + best_s):
-        k = np.where(np.abs(xs_all - px) <= 60)[0]
-        if len(k) == 0:
-            missing.append(name)
+HG = [(n, l) for n, l, use in REF if use]
+TEST = {"lamp": [("Tb", 487.70), ("Eu", 611.60)], "laser": [("Laser", 532.00)]}
+candidate = active = None
+
+
+def match(lines, peaks, shift=0):
+    rows = []
+    for name, nm in lines:
+        target = float(nm2px(nm)) + shift
+        hits = [p for p in peaks if abs(p["x"] - target) <= 60]
+        if len(hits) != 1:
+            raise ValueError(f"{name} ไม่พบพีคชัดเจนเพียงหนึ่งพีค")
+        rows.append(dict(name=name, nm=nm, x=hits[0]["x"]))
+    if any(b["x"] - a["x"] < 15 for a, b in zip(rows, rows[1:])):
+        raise ValueError("พีคไม่แยกจากกัน")
+    return rows
+
+
+def mercury(peaks):
+    # A single common displacement is allowed. Reject competing assignments.
+    pred = [float(nm2px(l)) for _, l in HG]
+    solutions = {}
+    for shift in range(-900, 901, 5):
+        if not all(any(abs(p["x"] - x - shift) <= 40 for p in peaks) for x in pred):
             continue
-        j = k[np.argmax(hs[k])]
-        matched.append({"name": name, "nm": lam, "x": float(xs_all[j])})
-    if len(matched) < 3:
-        return jsonify(ok=False, msg="พบเส้นอ้างอิงน้อยกว่า 3 เส้น (ไม่พบ: %s) ตรวจว่าส่องหลอดฟลูออเรสเซนต์อยู่และพิกเซลไม่อิ่มตัว" % ", ".join(missing))
-    xs = np.array([m["x"] for m in matched]); ls = np.array([m["nm"] for m in matched])
-    q, res = fit_cal(xs, ls, CAL["theta_c"], CAL["F"])
-    for m, r in zip(matched, res):
-        m["res"] = float(r)
-    return jsonify(ok=True, theta_c=float(q[0]), F=float(q[1]), rmse=float(np.sqrt(np.mean(res ** 2))),
-                   matched=matched, missing=missing)
+        rows = match(HG, peaks, shift)
+        solutions[tuple(r["x"] for r in rows)] = rows
+    if len(solutions) != 1:
+        raise ValueError("ต้องพบ Hg 404.66, 435.83 และ 546.07 แยกกันครบชุดเดียว ตรวจหลอดและแนวกล้อง")
+    xs, rows = next(iter(solutions.items()))
+    refs = np.array([r["nm"] for r in rows])
+    before = px2nm(xs)
+    q, residual = fit_cal(np.array(xs), refs, CAL["theta_c"], CAL["F"])
+    if not np.isfinite(q).all() or q[1] <= 0 or not np.isfinite(residual).all():
+        raise ValueError("คำนวณค่าไม่ได้")
+    for row, old, err in zip(rows, before, residual):
+        row.update(before=float(old), after=float(row["nm"] + err), res=float(err))
+    return dict(id=uuid.uuid4().hex, original=CAL.copy(), frame=state["frame_id"],
+                theta_c=float(q[0]), F=float(q[1]), matched=rows,
+                rmse_before=float(np.sqrt(np.mean((before - refs)**2))),
+                rmse=float(np.sqrt(np.mean(residual**2))))
 
 
-@app.route("/savecal")
-def save_cal():
-    CAL["theta_c"] = float(request.args["theta_c"]); CAL["F"] = float(request.args["F"])
-    CAL["source"] = "fluorescent fit %s, %s lines, RMSE %.2f nm" % (
-        datetime.now().strftime("%Y-%m-%d %H:%M"), request.args.get("n", "?"), float(request.args.get("rmse", "nan")))
-    with open(CAL_FILE, "w") as f:
-        json.dump(CAL, f, indent=1)
-    return "ok"
+def laser_width(profile, x):
+    y = np.asarray(profile, float)
+    center = round(x)
+    i = max(range(max(0, center-15), min(len(y), center+16)), key=y.__getitem__)
+    floor = min(y[max(0, i-120):i+121])
+    level = (floor + y[i]) / 2
+    edges = []
+    for direction in (-1, 1):
+        j = i
+        while 0 <= j < len(y) and y[j] > level:
+            j += direction
+        if j < 0 or j >= len(y) or j == i:
+            raise ValueError("ไม่พบขอบครึ่งความสูงทั้งสองด้าน")
+        k = j - direction
+        edges.append(j + (k-j)*(level-y[j])/(y[k]-y[j]))
+    width = float(px2nm(edges[1]) - px2nm(edges[0]))
+    if not np.isfinite(width) or width <= 0:
+        raise ValueError("FWHM ไม่ถูกต้อง")
+    return width
+
+
+def write_json(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(path), delete=False) as f:
+        json.dump(value, f, indent=2, allow_nan=False)
+    os.replace(f.name, path)
+
+
+def persist(run):
+    path = os.path.join(os.path.dirname(CAL_FILE), "run_" + run["id"] + ".json")
+    write_json(path, run)
+
+
+def fresh():
+    if not state["peaks"] or state["sat"] or time.monotonic()-state.get("captured", 0) > 5:
+        raise ValueError("รอภาพใหม่ที่มีพีคและพิกเซลอิ่มตัวเป็น 0")
+
+
+def current():
+    if not active or request.args.get("id") != active["id"]:
+        raise ValueError("ชุดวัดไม่ตรงกัน กรุณาโหลดหน้าใหม่")
+    return active
+
+
+@app.route("/experiment/<action>", methods=["POST"])
+def experiment(action):
+    global candidate, active, CAL
+    with lock:
+        try:
+            if action == "fit":
+                candidate = None
+                fresh()
+                candidate = mercury(state["peaks"])
+                return jsonify(ok=True, **candidate)
+            if action == "save":
+                if not candidate or request.args.get("id") != candidate["id"]:
+                    raise ValueError("กรุณาสอบเทียบใหม่")
+                new = dict(CAL, theta_c=candidate["theta_c"], F=candidate["F"],
+                           source="Hg " + datetime.now().isoformat(timespec="seconds"))
+                run = dict(candidate, lamp=[], laser=[], last=state["frame_id"], calibration=new)
+                persist(run)
+                if os.path.exists(CAL_FILE):
+                    shutil.copyfile(CAL_FILE, CAL_FILE + "." + run["id"] + ".bak")
+                write_json(CAL_FILE, new)
+                CAL, active, candidate = new, run, None
+                return jsonify(ok=True, run=run)
+            run = current()
+            if action not in TEST or len(run[action]) >= 5:
+                raise ValueError("ชุดนี้ครบแล้ว")
+            fresh()
+            fid = state["frame_id"]
+            if fid <= run["last"]:
+                raise ValueError("รอเฟรมใหม่")
+            peaks = state["peaks"]
+            if action == "lamp" and any(abs(p["x"] - nm2px(532.0)) <= 60 for p in peaks):
+                raise ValueError("พบพีคใกล้ 532 nm กรุณาแยกหลอดจากเลเซอร์")
+            rows = match(TEST[action], peaks)
+            if action == "laser":
+                if len(peaks) != 1:
+                    raise ValueError("วัดเลเซอร์แยกจากหลอด ต้องมีพีคเดียว")
+                width = laser_width(state["profile"], rows[0]["x"])
+                rows[0].update(fwhm=width, R=float(px2nm(rows[0]["x"]))/width)
+            for row in rows:
+                row.update(value=float(px2nm(row["x"])), frame=fid,
+                           time=datetime.now().isoformat(timespec="milliseconds"))
+            updated = dict(run, last=fid)
+            updated[action] = run[action] + [rows]
+            persist(updated)
+            active = updated
+            return jsonify(ok=True, run=active)
+        except ValueError as exc:
+            return jsonify(ok=False, msg=str(exc)), 400
+        except OSError:
+            return jsonify(ok=False, msg="เขียนไฟล์ไม่ได้ ตรวจพื้นที่และสิทธิ์"), 500
+
+
+@app.route("/experiment")
+def status():
+    with lock:
+        return jsonify(run=active)
+
+
+@app.route("/table/<int:number>")
+def table(number):
+    with lock:
+        try:
+            run = current()
+        except ValueError as exc:
+            return str(exc), 409
+    buf = io.StringIO()
+    out = csv.writer(buf)
+    if number == 2:
+        out.writerow(["line","reference_nm","pixel","before_nm","after_nm","RMSE_before_nm","RMSE_after_nm"])
+        for r in run["matched"]:
+            out.writerow([r["name"],f'{r["nm"]:.2f}',r["x"],r["before"],r["after"],run["rmse_before"],run["rmse"]])
+    elif number == 3 and all(len(run[k]) == 5 for k in TEST):
+        out.writerow(["source","line","reference_nm","mean_nm","sample_SD_nm","mean ± SD (nm)",
+                      "absolute_error_nm","<=2 nm"] +
+                     [f"{key}_{i}" for key in ("nm","frame","FWHM_nm","R") for i in range(1,6)])
+        for source, lines in TEST.items():
+            for j, (name, ref) in enumerate(lines):
+                samples = [s[j] for s in run[source]]
+                values = [s["value"] for s in samples]
+                mean, sd = statistics.mean(values), statistics.stdev(values)
+                error = abs(mean-ref)
+                out.writerow([source,name,f"{ref:.2f}",mean,sd,f"{mean:.4f} ± {sd:.4f}",
+                              error,"PASS" if error <= 2 else "FAIL"] + values +
+                             [s.get(key,"") for key in ("frame","fwhm","R") for s in samples])
+    else:
+        return "ต้องวัดหลอดและเลเซอร์อย่างละ 5 ครั้ง", 409
+    return Response("\ufeff"+buf.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition":f'attachment; filename=table{number}_{run["id"]}.csv',
+                             "Cache-Control":"no-store"})
 
 
 @app.route("/data")
