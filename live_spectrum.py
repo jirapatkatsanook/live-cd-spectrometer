@@ -152,13 +152,32 @@ def find_peaks(y, min_frac=0.08, min_dist=15, half=5):
     return out
 
 
+burst = None
+
+
+def record_frame(now, meta):
+    if burst is None:
+        return
+    t = now - burst["start"]
+    frames = burst["frames"]
+    exp = meta.get("ExposureTime")
+    if (len(frames) >= 3 or not 1 + len(frames) <= t <= 5 or
+            exp is None or abs(exp-state["exp"]) > max(100, state["exp"]*.02)):
+        return
+    if frames and frames[-1]["id"] == state["frame_id"]:
+        return
+    frames.append(dict(id=state["frame_id"], t=round(t, 3), rows=state["rows"],
+                       profile=state["profile"], sat=state["sat"], exp=state["exp"],
+                       gain=state["gain"], actual=exp, ag=meta.get("AnalogueGain")))
+
+
 def loop():
     t_last = time.time()
     while True:
-        img = cam.capture_array("main")                      # H x W x 3, uint8 (BGR order)
+        (img,), metadata = cam.capture_arrays(["main"])                      # H x W x 3, uint8 (BGR order)
         small = np.ascontiguousarray(img[::PREVIEW_STEP, ::PREVIEW_STEP])
         with lock:
-            y0, y1 = state["y0"], state["y1"]
+            y0, y1 = burst["rows"] if burst else (state["y0"], state["y1"])
         if y0 is None or y1 is None:
             # automatic: rows brighter than half of the brightest row band (found on the small image)
             rows = small.sum(axis=(1, 2), dtype=np.float64)
@@ -176,11 +195,36 @@ def loop():
             state.update(profile=prof.round(1).tolist(), peaks=peaks, sat=sat,
                          rows=[y0, y1], fps=round(1.0 / max(now - t_last, 1e-3), 2),
                          frame_id=state["frame_id"] + 1)
+            record_frame(time.monotonic(), metadata)
         t_last = now
 
 
-threading.Thread(target=loop, daemon=True).start()
+
 app = Flask(__name__)
+
+
+@app.route("/burst", methods=["POST"])
+def measure_three():
+    global burst
+    p = request.get_json()
+    with lock:
+        if burst is not None or not state["profile"]:
+            return Response(status=409)
+        if any(str(state[k] if state[k] is not None else "") != str(p.get(k))
+               for k in ("y0", "y1")) or any(float(p[k]) != state[k] for k in ("exp","gain")):
+            return Response(status=409)
+        start = time.monotonic()
+        burst = dict(start=start, frames=[], rows=state["rows"])
+    try:
+        time.sleep(max(0, start + 5 - time.monotonic()))
+    finally:
+        with lock:
+            result = burst["frames"]
+            burst = None
+    return jsonify(result)
+
+
+threading.Thread(target=loop, daemon=True).start()
 
 PAGE = """<!doctype html><html lang="th"><head><meta charset="utf-8">
 <title>Live spectrum</title>
@@ -197,7 +241,30 @@ canvas{display:block;width:100%;border:1px solid #ddd}
 #cam{background:#000}
 .cap{color:#666;margin:4px 0 12px}
 #peakbox{max-height:240px;overflow-y:auto;display:inline-block;border:1px solid #eee}
+</style><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{max-width:1240px;margin:16px auto;padding:0 14px;--accent:#1555a8;background:#f6f8fc;color:#152638}
+body.nile{--accent:#00695b;background:#f0faf7}
+button,input,select,.download{border:1px solid #becbd6;border-radius:8px;padding:7px;background:white;font:inherit}
+button:not(:disabled){cursor:pointer}button:hover:not(:disabled){border-color:var(--accent)}
+.switch{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
+.switch button{font-weight:650;padding:12px}
+[aria-pressed=true],#startRun:enabled,.download{background:var(--accent);color:white}
+#fluor,#peakbox+div{background:white;border-radius:12px;padding:14px;margin-bottom:12px;min-width:0!important}
+#clock{font-weight:bold;color:var(--accent);font-variant-numeric:tabular-nums}
+#files{display:flex;flex-wrap:wrap;gap:8px}#files:not(:empty){margin-top:10px}
+.nile #peakbox+div,.nile button[onclick="save()"],.nile button[onclick="copyData()"],.nile #c+.cap{display:none}
+canvas{box-sizing:border-box}progress{accent-color:var(--accent);width:100%}
 </style></head><body>
+<nav class="switch"><button id="part1" aria-pressed="true" disabled onclick="switchPart(1)">ตอนที่ 1 · สอบเทียบและวัดเส้นอ้างอิง</button>
+<button id="part2" aria-pressed="false" disabled onclick="switchPart(2)">ตอนที่ 2 · การเรืองแสง Nile Red</button></nav>
+<section id="fluor" hidden>
+<div class="bar"><b>LED 460 nm · ฟิลเตอร์สีส้ม</b>
+<label>รหัสจาน <input id="plate" maxlength="24" placeholder="เช่น H01"></label>
+<button id="startRun" onclick="runFive()">เริ่มวัด 5 วินาที</button><strong id="clock" role="status"></strong></div>
+<progress id="elapsed" max="5" value="0"></progress>
+<div>ตรวจแถววัดและ Gain ก่อนเริ่ม · เปิดไฟเองพร้อมกดเริ่ม ปิดเมื่อครบเวลา · เก็บ 3 เฟรม แยกไฟล์ CSV</div>
+<div id="files"></div></section>
 <h3 style="margin:0 0 8px">สเปกตรัมสด (แกนล่าง = พิกเซล 0–4056 · แกนบน = ความยาวคลื่นจากการสอบเทียบ)</h3>
 
 <div class="bar">
@@ -205,7 +272,7 @@ canvas{display:block;width:100%;border:1px solid #ddd}
  <label>Gain <input id="gain"></label>
  <label>แถว y0 <input id="y0" placeholder="อัตโนมัติ"></label>
  <label>แถว y1 <input id="y1" placeholder="อัตโนมัติ"></label>
- <button onclick="apply()">ใช้ค่า</button>
+ <button onclick="apply().catch(e=>alert(e.message))">ใช้ค่า</button>
  <button onclick="save()">บันทึก CSV</button>
 </div>
 <div class="bar">
@@ -265,7 +332,7 @@ async function load(){
  }finally{busy=false;}
 }
 
-function nearestRef(l){
+function nearestRef(l){if(part===2)return null;
  let best=null; REFS.forEach(rf=>{const d=l-rf.nm; if(Math.abs(d)<=6&&(!best||Math.abs(d)<Math.abs(best.d)))best={n:rf.name,d};});
  return best;
 }
@@ -277,7 +344,7 @@ function peakTable(){
    return `<tr><td>${p.x.toFixed(1)}</td><td>${l.toFixed(1)}</td><td>${p.h.toFixed(0)}</td><td>${nb?nb.n:'–'}</td><td>${nb?(nb.d>=0?'+':'')+nb.d.toFixed(2):'–'}</td></tr>`;}).join('');
 }
 
-function refLines(ctx,W,H,label){
+function refLines(ctx,W,H,label){if(part===2)return;
  ctx.save(); ctx.strokeStyle='#aaa'; ctx.setLineDash([4,4]); ctx.fillStyle='#888'; ctx.font='13px sans-serif';
  REFS.forEach(rf=>{const px=nm2px(rf.nm); if(!(px>=0&&px<SW))return; const x=X(px,W);
   ctx.beginPath(); ctx.moveTo(x,label?22:0); ctx.lineTo(x,H); ctx.stroke(); if(label)ctx.fillText(rf.name,x+3,36);});
@@ -372,7 +439,7 @@ function copyData(){
  L.push('พีค (px)\\tλ (nm)\\tความสูง\\tเส้นอ้างอิงใกล้สุด\\tΔλ (nm)');
  const ps=[]; [...last.peaks].sort((a,b)=>b.h-a.h).forEach(p=>{if(ps.length<12&&ps.every(q=>Math.abs(q.x-p.x)>80))ps.push(p);}); ps.sort((a,b)=>a.x-b.x);
  ps.forEach(p=>{const l=px2nm(p.x), nb=nearestRef(l); L.push([p.x.toFixed(1),l.toFixed(2),p.h.toFixed(0),nb?nb.n:'',nb?nb.d.toFixed(2):''].join('\\t'));});
- if(lastFit&&lastFit.ok){
+ if(part===1&&lastFit&&lastFit.ok){
   L.push('');
   L.push('ผลสอบเทียบล่าสุด\\tθc (°)\\t'+lastFit.theta_c.toFixed(4)+'\\tF (mm)\\t'+lastFit.F.toFixed(3)+'\\tRMSE (nm)\\t'+lastFit.rmse.toFixed(3));
   L.push('เส้น\\tλ อ้างอิง (nm)\\tพีค (px)\\tคลาดเคลื่อน (nm)');
@@ -400,11 +467,82 @@ async function saveCal(){
  await loadCal(); savebtn.disabled=true;
  document.getElementById('fitres').innerHTML+='<div style="color:#060">บันทึกแล้ว (calibration.json)</div>';
 }
+const el=id=>document.getElementById(id)
+let part=1, profiles={}, running=false, ready=false
+const fields=['exp','gain','y0','y1']
+function controls(){
+ const p=Object.fromEntries(fields.map(k=>[k,el(k).value.trim()]))
+ if(!(+p.exp>0 && +p.gain>0 && Number.isFinite(+p.gain) && Number.isInteger(+p.exp)) ||
+    ((p.y0 || p.y1) && !(p.y0 && p.y1 && Number.isInteger(+p.y0) && Number.isInteger(+p.y1) && +p.y0>=0 && +p.y0<+p.y1 && +p.y1<=SH)))throw Error('ตรวจ Exposure, Gain และช่วงแถว')
+ return p
+}
+function freeze(on){
+ for(const k of [...fields,'part1','part2','startRun','plate','pausebtn'])el(k).disabled=on
+ document.querySelector('button[onclick^="apply()"]').disabled=on
+}
 async function apply(){
- const q=new URLSearchParams({exp:exp.value,gain:gain.value,y0:y0.value,y1:y1.value});
- await fetch('/set?'+q);}
+ const p=controls()
+ const r=await fetch('/set?'+new URLSearchParams(p),{cache:'no-store'})
+ if(!r.ok)throw Error('ตั้งค่ากล้องไม่สำเร็จ')
+ profiles[part]=p
+}
+async function switchPart(n){
+ if(!ready||running||n===part)return
+ freeze(true)
+ const old=part
+ try{
+  if(paused)togglePause()
+  part=n
+  const p=profiles[n]||{...profiles[old],exp:100000}
+  fields.forEach(k=>el(k).value=p[k])
+  await apply()
+  document.body.classList.toggle('nile',n===2)
+  el('fluor').hidden=n===1
+  for(const i of [1,2])el('part'+i).setAttribute('aria-pressed',String(i===n))
+  if(last&&CAL){peakTable();draw();drawCam()}
+ }catch(e){part=old;fields.forEach(k=>el(k).value=profiles[old][k]);alert(e.message)}
+ finally{freeze(false)}
+}
+function addFiles(frames,name){
+ const stamp=Date.now()
+ frames.forEach((f,i)=>{
+  const lines=['sample,repeat,frame_id,time_s,exposure_us,actual_us,gain,actual_gain,y0,y1,saturated,pixel,wavelength_nm,intensity']
+  const prefix=[name,i+1,f.id,f.t,f.exp,f.actual,f.gain,f.ag,...f.rows,f.sat].join(',')
+  f.profile.forEach((v,x)=>lines.push([prefix,x,px2nm(x).toFixed(3),v].join(',')))
+  const a=document.createElement('a')
+  a.className='download';a.download=name+'_'+stamp+'_R'+(i+1)+'.csv'
+  a.textContent=name+' · R'+(i+1)+' · '+f.t+' s'+(f.sat?' ⚠ อิ่มตัว':'')
+  a.href=URL.createObjectURL(new Blob([lines.join('\\n')],{type:'text/csv'}))
+  el('files').prepend(a)
+ })
+}
+async function runFive(){
+ if(running||part!==2)return
+ const name=el('plate').value.trim()
+ if(!/^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$/.test(name))return alert('ใส่รหัส เช่น B01 หรือ H01')
+ if(paused||!CAL||!last)return alert('เปิดภาพสดก่อนวัด')
+ if(JSON.stringify(controls())!==JSON.stringify(profiles[2]))return alert('กดใช้ค่าก่อนวัด')
+ running=true;freeze(true)
+ const clock=el('clock'), start=performance.now()
+ const tick=()=>{let s=Math.min(5,(performance.now()-start)/1000);el('elapsed').value=s;clock.textContent=s>=5?'ปิด LED · รอข้อมูล':'เหลือ '+(5-s).toFixed(1)+' วินาที'}
+ tick()
+ const timer=setInterval(tick,60)
+ try{
+  const r=await fetch('/burst',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(profiles[2])})
+  if(!r.ok)throw Error('ตรวจค่ากล้องและแถววัด รอภาพใหม่แล้วลองอีกครั้ง')
+  const a=await r.json()
+  el('elapsed').value=5
+  clock.textContent='ปิด LED · '+a.length+'/3 เฟรม'+(a.length!==3?' · ข้อมูลไม่ครบ ให้ลองใหม่':'')
+  if(a.length===3)addFiles(a,name)
+ }catch(e){clock.textContent='ปิด LED · '+e.message}
+ finally{clearInterval(timer);running=false;freeze(false)}
+}
+freeze(true)
+fetch('/data').then(r=>r.json()).then(d=>{
+ fields.forEach(k=>el(k).value=d[k]??'')
+ profiles[1]=controls();ready=true;freeze(false)
+}).catch(()=>el('info').textContent='โหลดค่ากล้องไม่ได้ กรุณาโหลดหน้าใหม่')
 function save(){window.location='/csv';}
-fetch('/data').then(r=>r.json()).then(d=>{exp.value=d.exp;gain.value=d.gain;if(d.y0!==null){y0.value=d.y0;y1.value=d.y1;}});
 loadCal();
 setInterval(load,700);
 </script></body></html>"""
@@ -492,6 +630,8 @@ def frame_jpg():
 @app.route("/set")
 def set_params():
     with lock:
+        if burst is not None:
+            return Response(status=409)
         if request.args.get("exp"):
             state["exp"] = int(float(request.args["exp"]))
         if request.args.get("gain"):
